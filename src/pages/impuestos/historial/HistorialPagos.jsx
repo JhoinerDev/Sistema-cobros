@@ -1,6 +1,7 @@
 import { useState, useEffect } from 'react';
 import { db } from '../../../services/firebase';
-import { collection, query, orderBy, onSnapshot, doc, deleteDoc } from 'firebase/firestore';
+import { useAuth } from '../../../context/AuthContext';
+import { collection, query, orderBy, onSnapshot, doc, deleteDoc, writeBatch } from 'firebase/firestore';
 import { Search, FileDown, FileText, Calendar, Loader2, Filter, Trash2, ShieldCheck, X, AlertCircle, CheckCircle2, UserCircle, History, Clock } from 'lucide-react'; 
 import { generarComprobantePDF } from '../../../utils/generarReportes';
 import { imprimirPlanillaRecaudacion } from '../../../services/recaudacionService';
@@ -12,6 +13,9 @@ dayjs.extend(isBetween);
 dayjs.locale('es'); 
 
 export default function HistorialPagos() {
+  const { role } = useAuth();
+  const esAdmin = role === 'admin';
+
   const [pagos, setPagos] = useState([]);
   const [locatarios, setLocatarios] = useState([]);
   const [busqueda, setBusqueda] = useState("");
@@ -22,13 +26,16 @@ export default function HistorialPagos() {
   const [filtroMes, setFiltroMes] = useState(""); 
 
   const [fechaCobroOficial, setFechaCobroOficial] = useState("");
+
+  // Borrado de un solo pago
   const [pagoAEliminar, setPagoAEliminar] = useState(null);
-  const [claveAdmin, setClaveAdmin] = useState("");
-  const [errorClave, setErrorClave] = useState(false);
+
+  // Borrado de TODO el historial
+  const [mostrarBorrarTodo, setMostrarBorrarTodo] = useState(false);
+  const [textoConfirmar, setTextoConfirmar] = useState("");
+  const [borrando, setBorrando] = useState(false);
 
   const [expedienteSeleccionado, setExpedienteSeleccionado] = useState(null);
-
-  const CLAVE_MAESTRA = "1234admin"; 
 
   useEffect(() => {
     const unsubFecha = onSnapshot(doc(db, "configuracion", "fecha_cobro"), (snap) => {
@@ -46,13 +53,13 @@ export default function HistorialPagos() {
     const q = query(collection(db, "pagos_impuestos"), orderBy("fecha", "desc"));
     const unsubscribe = onSnapshot(q, (querySnapshot) => {
       const docs = [];
-      querySnapshot.forEach((doc) => { 
-        const data = doc.data();
+      querySnapshot.forEach((d) => { 
+        const data = d.data();
         // LOGICA DE CONEXIÓN: Priorizamos el campo 'periodo' que viene de la recaudación
         const periodoReferencia = data.periodo || (data.fecha ? dayjs(data.fecha.toDate()).format('YYYY-MM') : null);
         
         docs.push({ 
-          id: doc.id, 
+          id: d.id, 
           ...data,
           fechaMes: periodoReferencia 
         }); 
@@ -65,7 +72,7 @@ export default function HistorialPagos() {
       unsubLoc();
       unsubscribe();
       unsubFecha();
-      unsubTasa(); // <--- Agregas esta línea aquí
+      unsubTasa();
     };
   }, []);
 
@@ -95,19 +102,44 @@ export default function HistorialPagos() {
     return mesesPendientes;
   };
 
+  // ---- Borrar UN pago (solo admin) ----
   const confirmarEliminacion = async () => {
-    if (claveAdmin === CLAVE_MAESTRA) {
-      try {
-        await deleteDoc(doc(db, "pagos_impuestos", pagoAEliminar.id));
-        setPagoAEliminar(null);
-        setClaveAdmin("");
-        setErrorClave(false);
-        alert("Registro eliminado correctamente.");
-      } catch (error) {
-        alert("Error al intentar eliminar.");
+    if (!esAdmin || !pagoAEliminar) return;
+    try {
+      await deleteDoc(doc(db, "pagos_impuestos", pagoAEliminar.id));
+      setPagoAEliminar(null);
+    } catch (error) {
+      console.error(error);
+      alert("No se pudo eliminar. Verifica tus permisos.");
+    }
+  };
+
+  // ---- Borrar TODO el historial (solo admin) ----
+  const cerrarBorrarTodo = () => {
+    if (borrando) return;
+    setMostrarBorrarTodo(false);
+    setTextoConfirmar("");
+  };
+
+  const borrarHistorial = async () => {
+    if (!esAdmin || textoConfirmar !== "BORRAR" || pagos.length === 0) return;
+    setBorrando(true);
+    try {
+      // Firestore permite máximo 500 operaciones por lote
+      for (let i = 0; i < pagos.length; i += 450) {
+        const lote = writeBatch(db);
+        pagos.slice(i, i + 450).forEach((p) => {
+          lote.delete(doc(db, "pagos_impuestos", p.id));
+        });
+        await lote.commit();
       }
-    } else {
-      setErrorClave(true);
+      setMostrarBorrarTodo(false);
+      setTextoConfirmar("");
+    } catch (error) {
+      console.error(error);
+      alert("No se pudo borrar el historial. Verifica tus permisos.");
+    } finally {
+      setBorrando(false);
     }
   };
 
@@ -150,12 +182,24 @@ export default function HistorialPagos() {
           <h2 className="text-2xl font-black text-slate-800 tracking-tight">Historial de Recaudación</h2>
           <p className="text-[10px] text-emerald-600 font-bold uppercase tracking-widest">Panel de Auditoría y Control</p>
         </div>
-        <button 
-          onClick={() => imprimirPlanillaRecaudacion(pagosFiltrados, tasaDolar)}
-          className="w-full md:w-auto flex items-center justify-center gap-2 bg-emerald-600 text-white px-5 py-3 rounded-2xl text-xs font-black uppercase tracking-widest transition-all active:scale-95 shadow-xl shadow-emerald-100"
-        >
-          <FileText size={18} /> Exportar Reporte
-        </button>
+
+        <div className="w-full md:w-auto flex flex-col md:flex-row gap-3">
+          {esAdmin && (
+            <button
+              onClick={() => setMostrarBorrarTodo(true)}
+              disabled={pagos.length === 0}
+              className="w-full md:w-auto flex items-center justify-center gap-2 bg-rose-500 text-white px-5 py-3 rounded-2xl text-xs font-black uppercase tracking-widest transition-all active:scale-95 shadow-xl shadow-rose-100 disabled:opacity-40 disabled:cursor-not-allowed"
+            >
+              <Trash2 size={18} /> Borrar Historial
+            </button>
+          )}
+          <button 
+            onClick={() => imprimirPlanillaRecaudacion(pagosFiltrados, tasaDolar)}
+            className="w-full md:w-auto flex items-center justify-center gap-2 bg-emerald-600 text-white px-5 py-3 rounded-2xl text-xs font-black uppercase tracking-widest transition-all active:scale-95 shadow-xl shadow-emerald-100"
+          >
+            <FileText size={18} /> Exportar Reporte
+          </button>
+        </div>
       </div>
 
       <div className="bg-white p-4 rounded-[2rem] shadow-sm border border-slate-100 flex flex-col md:flex-row gap-4">
@@ -269,7 +313,9 @@ export default function HistorialPagos() {
                       <td className="px-6 py-4" onClick={(e) => e.stopPropagation()}>
                         <div className="flex justify-center gap-2">
                           <button onClick={() => generarComprobantePDF(pago)} className="p-3 bg-slate-100 text-slate-600 rounded-xl hover:bg-slate-200 transition-all active:scale-90"><FileDown size={18} /></button>
-                          <button onClick={() => setPagoAEliminar(pago)} className="p-3 bg-rose-50 text-rose-500 rounded-xl hover:bg-rose-100 transition-all active:scale-90"><Trash2 size={18} /></button>
+                          {esAdmin && (
+                            <button onClick={() => setPagoAEliminar(pago)} className="p-3 bg-rose-50 text-rose-500 rounded-xl hover:bg-rose-100 transition-all active:scale-90"><Trash2 size={18} /></button>
+                          )}
                         </div>
                       </td>
                     </tr>
@@ -361,18 +407,67 @@ export default function HistorialPagos() {
         </div>
       )}
 
+      {/* Confirmar borrado de UN pago */}
       {pagoAEliminar && (
         <div className="fixed inset-0 z-[70] flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm">
           <div className="bg-white w-full max-w-md rounded-[2.5rem] p-8 shadow-2xl animate-in zoom-in duration-200">
             <div className="flex justify-between items-start mb-6">
               <div className="bg-rose-50 p-3 rounded-2xl text-rose-500"><ShieldCheck size={32} /></div>
-              <button onClick={() => {setPagoAEliminar(null); setErrorClave(false); setClaveAdmin("");}} className="text-slate-300 hover:text-slate-500"><X size={24} /></button>
+              <button onClick={() => setPagoAEliminar(null)} className="text-slate-300 hover:text-slate-500"><X size={24} /></button>
             </div>
-            <h3 className="text-xl font-black text-slate-800 tracking-tight">Autorización Requerida</h3>
-            <p className="text-sm text-slate-500 mt-2 font-medium">Clave de administrador para eliminar registro de <span className="text-rose-500 font-bold">{pagoAEliminar.contribuyente}</span>.</p>
-            <div className="mt-6 space-y-4">
-              <input type="password" placeholder="••••" value={claveAdmin} onChange={(e) => setClaveAdmin(e.target.value)} className={`w-full p-4 bg-slate-50 border-2 ${errorClave ? 'border-rose-500' : 'border-transparent'} rounded-2xl text-center text-lg font-black outline-none focus:bg-white transition-all`} autoFocus />
-              <button onClick={confirmarEliminacion} className="w-full bg-slate-900 text-white py-4 rounded-2xl font-black uppercase tracking-widest text-xs shadow-xl active:scale-95 transition-all">Confirmar Borrado</button>
+            <h3 className="text-xl font-black text-slate-800 tracking-tight">Eliminar registro</h3>
+            <p className="text-sm text-slate-500 mt-2 font-medium">
+              ¿Seguro que deseas eliminar el pago de <span className="text-rose-500 font-bold">{pagoAEliminar.contribuyente}</span>? Esta acción no se puede deshacer.
+            </p>
+            <div className="mt-6 flex gap-3">
+              <button onClick={() => setPagoAEliminar(null)} className="flex-1 bg-slate-100 text-slate-600 py-4 rounded-2xl font-black uppercase tracking-widest text-xs active:scale-95 transition-all">Cancelar</button>
+              <button onClick={confirmarEliminacion} className="flex-1 bg-rose-500 text-white py-4 rounded-2xl font-black uppercase tracking-widest text-xs shadow-xl active:scale-95 transition-all">Eliminar</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Confirmar BORRAR HISTORIAL (todo) */}
+      {mostrarBorrarTodo && (
+        <div className="fixed inset-0 z-[80] flex items-center justify-center p-4 bg-slate-900/70 backdrop-blur-sm">
+          <div className="bg-white w-full max-w-md rounded-[2.5rem] p-8 shadow-2xl animate-in zoom-in duration-200">
+            <div className="flex justify-between items-start mb-6">
+              <div className="bg-rose-50 p-3 rounded-2xl text-rose-500"><AlertCircle size={32} /></div>
+              <button onClick={cerrarBorrarTodo} className="text-slate-300 hover:text-slate-500"><X size={24} /></button>
+            </div>
+            <h3 className="text-xl font-black text-slate-800 tracking-tight">Borrar historial</h3>
+            <p className="text-sm text-slate-500 mt-2 font-medium">
+              Vas a eliminar <span className="text-rose-500 font-black">TODO el historial</span>{" "}
+              ({pagos.length} {pagos.length === 1 ? "registro" : "registros"}), sin importar los filtros
+              que tengas activos. Esta acción no se puede deshacer.
+            </p>
+
+            <button
+              onClick={() => imprimirPlanillaRecaudacion(pagos, tasaDolar)}
+              className="mt-4 w-full flex items-center justify-center gap-2 bg-emerald-50 text-emerald-700 py-3 rounded-2xl text-xs font-black uppercase tracking-widest active:scale-95 transition-all"
+            >
+              <FileText size={16} /> Descargar reporte completo antes de borrar
+            </button>
+
+            <p className="text-xs text-slate-400 mt-4 font-bold uppercase tracking-widest">Escribe BORRAR para confirmar</p>
+            <input
+              type="text"
+              value={textoConfirmar}
+              onChange={(e) => setTextoConfirmar(e.target.value)}
+              placeholder="BORRAR"
+              autoFocus
+              className="mt-2 w-full p-4 bg-slate-50 border-2 border-transparent focus:border-rose-300 rounded-2xl text-center text-lg font-black outline-none transition-all"
+            />
+            <div className="mt-6 flex gap-3">
+              <button onClick={cerrarBorrarTodo} disabled={borrando} className="flex-1 bg-slate-100 text-slate-600 py-4 rounded-2xl font-black uppercase tracking-widest text-xs active:scale-95 transition-all disabled:opacity-50">Cancelar</button>
+              <button
+                onClick={borrarHistorial}
+                disabled={textoConfirmar !== "BORRAR" || borrando}
+                className="flex-1 bg-rose-500 text-white py-4 rounded-2xl font-black uppercase tracking-widest text-xs shadow-xl active:scale-95 transition-all disabled:opacity-40 disabled:cursor-not-allowed flex items-center justify-center gap-2"
+              >
+                {borrando ? <Loader2 className="animate-spin" size={16} /> : null}
+                {borrando ? "Borrando..." : "Borrar"}
+              </button>
             </div>
           </div>
         </div>
