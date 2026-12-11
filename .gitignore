@@ -26,4 +26,4 @@ dist-ssr
 # Database & Backend Secrets
 .env
 server/.env
-server/node_modules/
+server/node_modules/.firebase/
